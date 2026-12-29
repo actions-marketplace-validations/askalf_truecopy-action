@@ -35,12 +35,49 @@ inputs:
       verifying with zero changes. Set this only to point at a non-default path.
     required: false
     default: ''
+  require-signed:
+    description: >-
+      For 'verify': also fail any pinned entry that lacks a valid signature
+      from a trusted key (truecopy's --require-signed). Hash-pinning alone
+      proves the bytes didn't move; this additionally proves WHO pinned them —
+      and makes a lock substitution that strips sig+signed fail instead of
+      quietly downgrading to "ok, unsigned". Off by default: turning it on is
+      a policy ratchet for repos whose whole pinned set is already signed.
+    required: false
+    default: 'false'
   trust:
     description: >-
       Path to a truecopy.trust file for publisher-signature verification
       (optional; a repo-committed truecopy.trust is picked up by truecopy itself).
     required: false
     default: ''
+  mcp:
+    description: >-
+      For 'verify': also start each MCP server pinned in the client config and
+      hold what it serves now to the lock (truecopy's `verify --mcp`). A server
+      whose tools or instructions changed since the pin fails the build, and so
+      does one whose launch line changed. A server is started only when its
+      lock entry verifies and its launch in the config is the pinned one.
+      This runs the servers' own code on the runner, with the job's
+      environment: use it in a job that holds no secrets. truecopy starts
+      nothing while CANON_SIGNING_KEY is set, and the step fails. Needs
+      truecopy 0.11.0 or later: an older truecopy ignores the flag and reports
+      a clean verify, so the action refuses the combination.
+    required: false
+    default: 'false'
+  mcp-config:
+    description: >-
+      For 'mcp': the MCP client config to read. Empty means `.mcp.json` in the
+      working directory; name `.cursor/mcp.json`, `.vscode/mcp.json` or another
+      client's file here.
+    required: false
+    default: ''
+  mcp-strict:
+    description: >-
+      For 'mcp': also fail a server that is in the config and not in the lock
+      (truecopy's `--strict`). Such a server is never started either way.
+    required: false
+    default: 'false'
   working-directory:
     description: 'Directory to run truecopy in.'
     required: false
@@ -52,7 +89,7 @@ inputs:
       of v0.9.0 or later installs from the signed release tarball; anything else
       falls back to a git install, which npm v12 blocks by default.
 
-      Default is v0.10.3, not v0.10.0, and the difference is load-bearing:
+      Default is v0.11.0, not v0.10.0, and the difference is load-bearing:
       truecopy 0.10.0 still declares `@askalf/redstamp` as a GIT dependency, so
       installing it from a tarball only moves the git dep one level down and npm
       v12 still refuses. 0.10.1 pins redstamp to its signed release tarball
@@ -62,9 +99,16 @@ inputs:
       array form (`'-ExecutionPolicy','Bypass',...`), which scored green while
       the equivalent space-separated command correctly scored black
       (askalf/redstamp#124). A `verify`/`scan` run through this action on an
-      older ref can miss a skill or MCP server using that evasion shape.
+      older ref can miss a skill or MCP server using that evasion shape. 0.10.4
+      fixes concurrent pins failing with EPERM on Windows (askalf/truecopy#197).
+      0.10.5 prints the version for `--version`, and a lock file in a read-only
+      directory fails at once with the real error instead of spinning for 10 s.
+      0.10.6 changes no code. 0.11.0 adds `verify --mcp`, which the `mcp` input
+      needs, and makes a plain `verify` check an MCP pin's per-tool hashes
+      against its manifest, so a lock edited to vouch for a different tool no
+      longer verifies (askalf/truecopy#418).
     required: false
-    default: 'v0.10.3'
+    default: 'v0.11.0'
   verify-attestation:
     description: >-
       Verify the release tarball's Sigstore attestation (`gh attestation verify
@@ -82,6 +126,7 @@ runs:
   using: 'composite'
   steps:
     - name: Install truecopy
+      id: install
       shell: bash
       env:
         TRUECOPY_REF: ${{ inputs.truecopy-ref }}
@@ -89,6 +134,17 @@ runs:
         GH_TOKEN: ${{ github.token }}
       run: |
         set -uo pipefail
+
+        # An input as it goes into a ::error:: line: escaped the way the runner
+        # reads it back, so a line break in it cannot start another command.
+        # xpg_echo off, or echo makes a line break of a backslash and an n.
+        shopt -u xpg_echo
+        esc() {
+          local s=$1 pct='%' cr=$'\r' nl=$'\n'
+          s=${s//$pct/%25}
+          s=${s//$cr/%0D}
+          printf '%s' "${s//$nl/%0A}"
+        }
 
         if ! command -v node >/dev/null 2>&1; then
           echo "::error::node not found on this runner — add an actions/setup-node step (node-version >= 20) before this action"
@@ -101,6 +157,17 @@ runs:
         fi
 
         npm_major="$(npm -v | cut -d. -f1)"
+
+        # Install into a prefix under RUNNER_TEMP, never the global one. The
+        # global prefix (/usr/lib/node_modules on a distro node) is root-owned
+        # on a non-root self-hosted runner, so `npm install -g` cannot write it.
+        # RUNNER_TEMP is writable by the runner user on every runner and is
+        # emptied between jobs. The explicit --prefix also overrides any
+        # npm_config_prefix in the environment.
+        prefix="${RUNNER_TEMP}/truecopy-action"
+        rm -rf "$prefix"
+        mkdir -p "$prefix"
+        bin="${prefix}/node_modules/.bin"
 
         # Prefer the signed release tarball. npm v12 blocks git dependencies by
         # default, and a supply-chain gate should not install itself over the
@@ -130,7 +197,7 @@ runs:
                 exit 1
               fi
             fi
-            if npm install -g --no-fund --no-audit "${tmp}/${tgz}"; then
+            if npm install --prefix "$prefix" --no-fund --no-audit "${tmp}/${tgz}"; then
               installed=1
               echo "truecopy ${ver} installed from the signed release tarball"
             else
@@ -138,24 +205,37 @@ runs:
               exit 1
             fi
           else
-            echo "::notice::no release tarball for v${ver} (assets start at v0.9.0) — falling back to a git install"
+            echo "::notice::no release tarball for v$(esc "$ver") (assets start at v0.9.0), falling back to a git install"
           fi
         fi
 
         if [ "$installed" -eq 0 ]; then
           if [ "$npm_major" -ge 12 ]; then
             echo "::warning::npm ${npm_major} blocks git dependencies by default; retrying with --allow-git. Pin truecopy-ref to a release tag >= v0.9.0 to install from the signed tarball instead."
-            if ! npm install -g --allow-git --no-fund --no-audit "github:askalf/truecopy#${TRUECOPY_REF}"; then
-              echo "::error::git install of '${TRUECOPY_REF}' failed under npm ${npm_major}, which blocks git dependencies. Set truecopy-ref to a release tag >= v0.9.0 (e.g. v0.10.0) so the action installs from the signed release tarball."
+            if ! npm install --prefix "$prefix" --allow-git --no-fund --no-audit "github:askalf/truecopy#${TRUECOPY_REF}"; then
+              echo "::error::git install of '$(esc "$TRUECOPY_REF")' failed under npm ${npm_major}, which blocks git dependencies. Set truecopy-ref to a release tag >= v0.9.0 (e.g. v0.10.0) so the action installs from the signed release tarball."
               exit 1
             fi
           else
-            if ! npm install -g --no-fund --no-audit "github:askalf/truecopy#${TRUECOPY_REF}"; then
-              echo "::error::git install of '${TRUECOPY_REF}' failed"
+            if ! npm install --prefix "$prefix" --no-fund --no-audit "github:askalf/truecopy#${TRUECOPY_REF}"; then
+              echo "::error::git install of '$(esc "$TRUECOPY_REF")' failed"
               exit 1
             fi
           fi
         fi
+
+        if [ ! -f "${bin}/truecopy" ]; then
+          echo "::error::truecopy installed but ${bin}/truecopy is missing"
+          exit 1
+        fi
+        # The version that was installed, read from the package itself, so it
+        # is right for a branch or a SHA as well as for a tag.
+        installed_version="$(node -p 'require(process.argv[1]).version' "${prefix}/node_modules/@askalf/truecopy/package.json" 2>/dev/null || true)"
+        echo "version=${installed_version}" >> "$GITHUB_OUTPUT"
+        # The run step calls this exact binary. The PATH entry lets the
+        # caller's later steps run a bare `truecopy`.
+        echo "bin=${bin}" >> "$GITHUB_OUTPUT"
+        echo "${bin}" >> "$GITHUB_PATH"
 
     - name: Run truecopy
       id: run
@@ -167,13 +247,66 @@ runs:
         TRUECOPY_MARKETPLACE: ${{ inputs.marketplace }}
         TRUECOPY_LOCK: ${{ inputs.lock }}
         TRUECOPY_TRUST: ${{ inputs.trust }}
+        TRUECOPY_REQUIRE_SIGNED: ${{ inputs.require-signed }}
+        TRUECOPY_MCP: ${{ inputs.mcp }}
+        TRUECOPY_MCP_CONFIG: ${{ inputs.mcp-config }}
+        TRUECOPY_MCP_STRICT: ${{ inputs.mcp-strict }}
+        TRUECOPY_VERSION: ${{ steps.install.outputs.version }}
+        TRUECOPY_BIN: ${{ steps.install.outputs.bin }}
       run: |
+        # An input as it goes into a ::error:: line: escaped the way the runner
+        # reads it back, so a line break in it cannot start another command.
+        # xpg_echo off, or echo makes a line break of a backslash and an n.
+        shopt -u xpg_echo
+        esc() {
+          local s=$1 pct='%' cr=$'\r' nl=$'\n'
+          s=${s//$pct/%25}
+          s=${s//$cr/%0D}
+          printf '%s' "${s//$nl/%0A}"
+        }
+
+        # Anything but true or false would leave the live check off without a
+        # word. An omitted input arrives as 'false', so an empty value is an
+        # expression that resolved to nothing, such as an unset variable.
+        for value in "$TRUECOPY_MCP" "$TRUECOPY_MCP_STRICT"; do
+          case "$value" in
+            true|false) ;;
+            *) echo "::error::'mcp' and 'mcp-strict' take true or false (got '$(esc "$value")')"; exit 2 ;;
+          esac
+        done
+
+        # The live check exists from truecopy 0.11.0. An older truecopy takes
+        # `verify --mcp` for a plain `verify` and exits 0 without starting a
+        # server, which would read as a live check that passed.
+        if [ "$TRUECOPY_MCP" = "true" ]; then
+          if [ "$TRUECOPY_CMD" != "verify" ]; then
+            echo "::error::'mcp' goes with command 'verify' (got '$(esc "$TRUECOPY_CMD")')"
+            exit 2
+          fi
+          if ! node -e '
+            const m = /^(\d+)\.(\d+)\.(\d+)/.exec(process.argv[1] || "");
+            process.exit(m && (Number(m[1]) > 0 || Number(m[2]) >= 11) ? 0 : 1);
+          ' "$TRUECOPY_VERSION"; then
+            echo "::error::'mcp' needs truecopy 0.11.0 or later, and this run installed '${TRUECOPY_VERSION:-an unknown version}'. Set truecopy-ref to v0.11.0 or later."
+            exit 2
+          fi
+        elif [ -n "$TRUECOPY_MCP_CONFIG" ] || [ "$TRUECOPY_MCP_STRICT" = "true" ]; then
+          echo "::error::'mcp-config' and 'mcp-strict' do nothing without mcp: true"
+          exit 2
+        fi
+
         args=()
         case "$TRUECOPY_CMD" in
           verify)
             args=(verify)
             if [ -n "$TRUECOPY_LOCK" ]; then args+=(--lock "$TRUECOPY_LOCK"); fi
             if [ -n "$TRUECOPY_TRUST" ]; then args+=(--trust "$TRUECOPY_TRUST"); fi
+            if [ "$TRUECOPY_REQUIRE_SIGNED" = "true" ]; then args+=(--require-signed); fi
+            if [ "$TRUECOPY_MCP" = "true" ]; then
+              args+=(--mcp)
+              if [ -n "$TRUECOPY_MCP_CONFIG" ]; then args+=(--mcp-config "$TRUECOPY_MCP_CONFIG"); fi
+              if [ "$TRUECOPY_MCP_STRICT" = "true" ]; then args+=(--strict); fi
+            fi
             ;;
           scan)
             if [ -z "$TRUECOPY_PATHS" ] && [ -z "$TRUECOPY_MARKETPLACE" ]; then
@@ -187,20 +320,33 @@ runs:
             if [ -n "$TRUECOPY_MARKETPLACE" ]; then args+=(--marketplace "$TRUECOPY_MARKETPLACE"); fi
             ;;
           *)
-            echo "::error::unknown command '$TRUECOPY_CMD' — use 'verify' or 'scan'"
+            echo "::error::unknown command '$(esc "$TRUECOPY_CMD")': use 'verify' or 'scan'"
             exit 2
             ;;
         esac
 
         report="$RUNNER_TEMP/truecopy-report.txt"
         status=0
-        truecopy "${args[@]}" 2>&1 | tee "$report" || status=$?
+        # truecopy prints names and messages that come from what it checks: a
+        # manifest's name, a live server's tool names and stderr. One of those
+        # can hold a line break followed by a workflow command such as
+        # `::error::`, so the runner is told to read no commands until the
+        # output is over. The token is random, so the output cannot end it.
+        stop="$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
+        echo "::stop-commands::${stop}"
+        "${TRUECOPY_BIN}/truecopy" "${args[@]}" 2>&1 | tee "$report" || status=$?
+        echo "::${stop}::"
 
+        # Random delimiter that never occurs in the report text.
+        delim=''
+        while [ -z "$delim" ] || grep -qF "$delim" "$report"; do
+          delim="TRUECOPY_REPORT_$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
+        done
         {
-          echo 'report<<TRUECOPY_REPORT_EOF'
+          echo "report<<${delim}"
           head -c 65536 "$report"
           echo ''
-          echo 'TRUECOPY_REPORT_EOF'
+          echo "${delim}"
         } >> "$GITHUB_OUTPUT"
 
         {

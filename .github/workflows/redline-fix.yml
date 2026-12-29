@@ -1,0 +1,55 @@
+# Redline fix: when Redline requests changes on a pull request here, the ops tick dispatches this run
+# with the PR, the head Redline reviewed and the review. The fix itself is computed by
+# askalf/ci (redline-fix-run.yml) on this repository's fix-lane runner and uploaded as
+# the redline-fix artifact. Nothing here pushes or comments, and no token that could is on the
+# runner: the ops tick verifies the artifact and pushes the fix to the PR branch with its own token.
+name: Redline fix
+run-name: Redline fix ${{ github.repository }}#${{ inputs.pr }} @ ${{ inputs.head }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number.
+        required: true
+        type: string
+      head:
+        description: The full commit sha Redline reviewed. The run fails if the PR has moved past it.
+        required: true
+        type: string
+      review:
+        description: URL of the REQUEST_CHANGES review being answered.
+        required: true
+        type: string
+      dry_run:
+        description: Compute the fix and upload its diff; no commit, no bundle.
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  pull-requests: read
+
+# One group per review. GitHub keeps one running and one pending run per group and cancels the
+# pending one when another queues, whatever cancel-in-progress says, so reviews sharing a group
+# could lose a run and the artifact the ops tick reads for it. Runs for different reviews never touch
+# each other; a repeat dispatch of the same review waits for the running one instead of
+# cancelling it, and whichever of its runs survives produces that review's artifact.
+concurrency:
+  group: fix-${{ github.repository }}-${{ inputs.pr }}-${{ inputs.review }}
+  cancel-in-progress: false
+
+jobs:
+  fix:
+    # Pinned so a change to the fix workflow reaches this repo only through a reviewed bump here.
+    uses: askalf/ci/.github/workflows/redline-fix-run.yml@9a720d854f56dceb6ec1d72740d779677c790c99 # main 2026-12-29, askalf/ci#339
+    with:
+      redline-ref: 9a720d854f56dceb6ec1d72740d779677c790c99
+      # truecopy-action-fix is this repository's fix-lane runner: its own non-root account, one job
+      # per registration. Only this workflow targets that label.
+      runner-label: truecopy-action-fix
+      pr: ${{ inputs.pr }}
+      head: ${{ inputs.head }}
+      review: ${{ inputs.review }}
+      dry_run: ${{ inputs.dry_run }}

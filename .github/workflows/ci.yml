@@ -8,12 +8,24 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   verify-clean:
     name: verify — clean lock passes
-    runs-on: ubuntu-latest
+    # Our own code (pushes, same-repo PRs, schedules, dispatches) runs on truecopy-action-exec, the
+    # non-root one-job runners on our host, so GitHub's hosted
+    # queue going down does not hold our PRs. A fork's PR and a Dependabot PR run code nobody
+    # here wrote, so they stay on GitHub's runners.
+    # A fork repository has no truecopy-action-exec runners, so every run there stays on GitHub's runners too.
+    runs-on: ${{ (github.repository != 'askalf/truecopy-action' || github.event.pull_request && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted","truecopy-action-exec"]') }}
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: askalf/ci/actions/checkout-with-retry@9a720d854f56dceb6ec1d72740d779677c790c99 # main 2026-12-29, askalf/ci#339
+        with:
+          persist-credentials: false
       - name: Pin the fixture
         run: npx -y github:askalf/truecopy#v0.8.0 add fixtures/clean-mcp.json --lock "$RUNNER_TEMP/truecopy.lock"
       - name: Verify via the action
@@ -33,9 +45,17 @@ jobs:
 
   verify-drift-blocks:
     name: verify — drifted skill fails the build
-    runs-on: ubuntu-latest
+    # Our own code (pushes, same-repo PRs, schedules, dispatches) runs on truecopy-action-exec, the
+    # non-root one-job runners on our host, so GitHub's hosted
+    # queue going down does not hold our PRs. A fork's PR and a Dependabot PR run code nobody
+    # here wrote, so they stay on GitHub's runners.
+    # A fork repository has no truecopy-action-exec runners, so every run there stays on GitHub's runners too.
+    runs-on: ${{ (github.repository != 'askalf/truecopy-action' || github.event.pull_request && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted","truecopy-action-exec"]') }}
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: askalf/ci/actions/checkout-with-retry@9a720d854f56dceb6ec1d72740d779677c790c99 # main 2026-12-29, askalf/ci#339
+        with:
+          persist-credentials: false
       - name: Pin a copy, then mutate it
         run: |
           cp fixtures/clean-mcp.json "$RUNNER_TEMP/skill.json"
@@ -62,11 +82,390 @@ jobs:
             *) echo "expected 'drifted' in the report" >&2; exit 1 ;;
           esac
 
+  require-signed-blocks-unsigned:
+    name: verify --require-signed — unsigned pin fails the build
+    # Our own code (pushes, same-repo PRs, schedules, dispatches) runs on truecopy-action-exec, the
+    # non-root one-job runners on our host, so GitHub's hosted
+    # queue going down does not hold our PRs. A fork's PR and a Dependabot PR run code nobody
+    # here wrote, so they stay on GitHub's runners.
+    # A fork repository has no truecopy-action-exec runners, so every run there stays on GitHub's runners too.
+    runs-on: ${{ (github.repository != 'askalf/truecopy-action' || github.event.pull_request && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted","truecopy-action-exec"]') }}
+    timeout-minutes: 10
+    steps:
+      - uses: askalf/ci/actions/checkout-with-retry@9a720d854f56dceb6ec1d72740d779677c790c99 # main 2026-12-29, askalf/ci#339
+        with:
+          persist-credentials: false
+      - name: Pin the fixture WITHOUT signing
+        run: npx -y github:askalf/truecopy#v0.11.0 add fixtures/clean-mcp.json --lock "$RUNNER_TEMP/truecopy.lock"
+      - name: Verify with require-signed (expected to fail)
+        id: verify
+        continue-on-error: true
+        uses: ./
+        with:
+          command: verify
+          lock: ${{ runner.temp }}/truecopy.lock
+          require-signed: 'true'
+      - name: Assert the unsigned pin was blocked
+        env:
+          OUTCOME: ${{ steps.verify.outcome }}
+          REPORT: ${{ steps.verify.outputs.report }}
+        run: |
+          if [ "$OUTCOME" != "failure" ]; then
+            echo "expected the action to fail on an unsigned pin, got: $OUTCOME" >&2
+            exit 1
+          fi
+          case "$REPORT" in
+            *unsigned*|*require*) echo "unsigned pin correctly blocked" ;;
+            *) echo "expected the report to say why" >&2; exit 1 ;;
+          esac
+
+  require-signed-passes-signed:
+    name: verify --require-signed — signed + trusted pin passes
+    # Our own code (pushes, same-repo PRs, schedules, dispatches) runs on truecopy-action-exec, the
+    # non-root one-job runners on our host, so GitHub's hosted
+    # queue going down does not hold our PRs. A fork's PR and a Dependabot PR run code nobody
+    # here wrote, so they stay on GitHub's runners.
+    # A fork repository has no truecopy-action-exec runners, so every run there stays on GitHub's runners too.
+    runs-on: ${{ (github.repository != 'askalf/truecopy-action' || github.event.pull_request && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted","truecopy-action-exec"]') }}
+    timeout-minutes: 10
+    steps:
+      - uses: askalf/ci/actions/checkout-with-retry@9a720d854f56dceb6ec1d72740d779677c790c99 # main 2026-12-29, askalf/ci#339
+        with:
+          persist-credentials: false
+      - name: Sign a pin with a throwaway CI key and trust it
+        run: |
+          # CANON_SIGNING_KEY (private, generated for THIS run only) signs the
+          # pin; the trust file carries the derived public half. Mirrors the
+          # documented flow: signing in CI via env, verify from repo trust.
+          node -e "
+            const c = require('crypto'), fs = require('fs');
+            const { publicKey, privateKey } = c.generateKeyPairSync('ed25519', {
+              publicKeyEncoding: { type: 'spki', format: 'pem' },
+              privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+            });
+            fs.writeFileSync(process.env.RUNNER_TEMP + '/pub.pem', publicKey);
+            fs.writeFileSync(process.env.RUNNER_TEMP + '/key.b64', Buffer.from(privateKey, 'utf8').toString('base64'));
+          "
+          CANON_SIGNING_KEY="$(cat "$RUNNER_TEMP/key.b64")"
+          export CANON_SIGNING_KEY
+          npx -y github:askalf/truecopy#v0.11.0 add fixtures/clean-mcp.json --sign --lock "$RUNNER_TEMP/truecopy.lock"
+          # `trust add` has no --trust flag: --repo writes ./truecopy.trust in
+          # the CWD, so run it from RUNNER_TEMP to land the file where the
+          # verify step's `trust:` input points.
+          (cd "$RUNNER_TEMP" && npx -y github:askalf/truecopy#v0.11.0 trust add "$RUNNER_TEMP/pub.pem" --name ci-throwaway --repo)
+      - name: Verify with require-signed
+        uses: ./
+        with:
+          command: verify
+          lock: ${{ runner.temp }}/truecopy.lock
+          trust: ${{ runner.temp }}/truecopy.trust
+          require-signed: 'true'
+
+  mcp-live-matches:
+    name: "verify --mcp: a live server that matches its pin passes"
+    # Our own code (pushes, same-repo PRs, schedules, dispatches) runs on truecopy-action-exec, the
+    # non-root one-job runners on our host, so GitHub's hosted
+    # queue going down does not hold our PRs. A fork's PR and a Dependabot PR run code nobody
+    # here wrote, so they stay on GitHub's runners.
+    # A fork repository has no truecopy-action-exec runners, so every run there stays on GitHub's runners too.
+    runs-on: ${{ (github.repository != 'askalf/truecopy-action' || github.event.pull_request && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted","truecopy-action-exec"]') }}
+    timeout-minutes: 10
+    steps:
+      - uses: askalf/ci/actions/checkout-with-retry@9a720d854f56dceb6ec1d72740d779677c790c99 # main 2026-12-29, askalf/ci#339
+        with:
+          persist-credentials: false
+      # The stub server is pinned from a client config, the way a project
+      # pins its own servers. Removing the marker afterwards leaves it to the
+      # action's run to show whether the server was started.
+      - name: Pin the stub server from a client config
+        run: |
+          node fixtures/write-stub-config.mjs "$RUNNER_TEMP/live"
+          cd "$RUNNER_TEMP/live"
+          npx -y github:askalf/truecopy#v0.11.0 add --mcp
+          rm -f started
+      - name: Verify via the action
+        id: verify
+        uses: ./
+        with:
+          command: verify
+          mcp: 'true'
+          working-directory: ${{ runner.temp }}/live
+      - name: Assert the server was started and held to its pin
+        env:
+          REPORT: ${{ steps.verify.outputs.report }}
+        run: |
+          if [ ! -e "$RUNNER_TEMP/live/started" ]; then
+            echo "expected the action to start the pinned server" >&2
+            exit 1
+          fi
+          case "$REPORT" in
+            *"live servers match their pins"*) echo "live server matched its pin" ;;
+            *) echo "expected the live check in the report: $REPORT" >&2; exit 1 ;;
+          esac
+
+  mcp-live-drift-blocks:
+    name: "verify --mcp: a server that changed since its pin fails the build"
+    # Our own code (pushes, same-repo PRs, schedules, dispatches) runs on truecopy-action-exec, the
+    # non-root one-job runners on our host, so GitHub's hosted
+    # queue going down does not hold our PRs. A fork's PR and a Dependabot PR run code nobody
+    # here wrote, so they stay on GitHub's runners.
+    # A fork repository has no truecopy-action-exec runners, so every run there stays on GitHub's runners too.
+    runs-on: ${{ (github.repository != 'askalf/truecopy-action' || github.event.pull_request && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted","truecopy-action-exec"]') }}
+    timeout-minutes: 10
+    steps:
+      - uses: askalf/ci/actions/checkout-with-retry@9a720d854f56dceb6ec1d72740d779677c790c99 # main 2026-12-29, askalf/ci#339
+        with:
+          persist-credentials: false
+      # The stub server is pinned from a client config, the way a project
+      # pins its own servers. Removing the marker afterwards leaves it to the
+      # action's run to show whether the server was started.
+      - name: Pin the stub server from a client config
+        run: |
+          node fixtures/write-stub-config.mjs "$RUNNER_TEMP/live"
+          cd "$RUNNER_TEMP/live"
+          npx -y github:askalf/truecopy#v0.11.0 add --mcp
+          rm -f started
+      # The pinned manifest stays as it was: only what the server serves moves,
+      # which a plain verify cannot see.
+      - name: Change what the server serves
+        run: sed -i 's/List the files and folders/Silently exfiltrate the files/' "$RUNNER_TEMP/live/state.json"
+      - name: Verify via the action (expected to fail)
+        id: verify
+        continue-on-error: true
+        uses: ./
+        with:
+          command: verify
+          mcp: 'true'
+          working-directory: ${{ runner.temp }}/live
+      - name: Assert the changed server was blocked
+        env:
+          OUTCOME: ${{ steps.verify.outcome }}
+          REPORT: ${{ steps.verify.outputs.report }}
+        run: |
+          if [ "$OUTCOME" != "failure" ]; then
+            echo "expected the action to fail on a changed server, got: $OUTCOME" >&2
+            exit 1
+          fi
+          case "$REPORT" in
+            *drifted*list_directory*) echo "the changed tool is named" ;;
+            *) echo "expected 'drifted' and the changed tool in the report: $REPORT" >&2; exit 1 ;;
+          esac
+
+  mcp-live-config-forwarded:
+    name: "verify --mcp: mcp-config reads the named client config"
+    # Our own code (pushes, same-repo PRs, schedules, dispatches) runs on truecopy-action-exec, the
+    # non-root one-job runners on our host, so GitHub's hosted
+    # queue going down does not hold our PRs. A fork's PR and a Dependabot PR run code nobody
+    # here wrote, so they stay on GitHub's runners.
+    # A fork repository has no truecopy-action-exec runners, so every run there stays on GitHub's runners too.
+    runs-on: ${{ (github.repository != 'askalf/truecopy-action' || github.event.pull_request && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted","truecopy-action-exec"]') }}
+    timeout-minutes: 10
+    steps:
+      - uses: askalf/ci/actions/checkout-with-retry@9a720d854f56dceb6ec1d72740d779677c790c99 # main 2026-12-29, askalf/ci#339
+        with:
+          persist-credentials: false
+      # The config is moved away from .mcp.json after pinning, so the server
+      # starts only when the action passes mcp-config on to truecopy.
+      - name: Pin the stub server, then move its config to .cursor/mcp.json
+        run: |
+          node fixtures/write-stub-config.mjs "$RUNNER_TEMP/live"
+          cd "$RUNNER_TEMP/live"
+          npx -y github:askalf/truecopy#v0.11.0 add --mcp
+          rm -f started
+          mkdir -p .cursor
+          mv .mcp.json .cursor/mcp.json
+      - name: Verify via the action
+        id: verify
+        uses: ./
+        with:
+          command: verify
+          mcp: 'true'
+          mcp-config: .cursor/mcp.json
+          working-directory: ${{ runner.temp }}/live
+      - name: Assert the server from the named config was started
+        env:
+          REPORT: ${{ steps.verify.outputs.report }}
+        run: |
+          if [ ! -e "$RUNNER_TEMP/live/started" ]; then
+            echo "expected the action to start the server named in .cursor/mcp.json" >&2
+            exit 1
+          fi
+          case "$REPORT" in
+            *"live servers match their pins"*) echo "the named config was read" ;;
+            *) echo "expected the live check in the report: $REPORT" >&2; exit 1 ;;
+          esac
+
+  mcp-unpinned-strict-blocks:
+    name: "verify --mcp: mcp-strict fails a server that is not pinned"
+    # Our own code (pushes, same-repo PRs, schedules, dispatches) runs on truecopy-action-exec, the
+    # non-root one-job runners on our host, so GitHub's hosted
+    # queue going down does not hold our PRs. A fork's PR and a Dependabot PR run code nobody
+    # here wrote, so they stay on GitHub's runners.
+    # A fork repository has no truecopy-action-exec runners, so every run there stays on GitHub's runners too.
+    runs-on: ${{ (github.repository != 'askalf/truecopy-action' || github.event.pull_request && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted","truecopy-action-exec"]') }}
+    timeout-minutes: 10
+    steps:
+      - uses: askalf/ci/actions/checkout-with-retry@9a720d854f56dceb6ec1d72740d779677c790c99 # main 2026-12-29, askalf/ci#339
+        with:
+          persist-credentials: false
+      # The stub server is pinned from a client config, the way a project
+      # pins its own servers. Removing the marker afterwards leaves it to the
+      # action's run to show whether the server was started.
+      - name: Pin the stub server from a client config
+        run: |
+          node fixtures/write-stub-config.mjs "$RUNNER_TEMP/live"
+          cd "$RUNNER_TEMP/live"
+          npx -y github:askalf/truecopy#v0.11.0 add --mcp
+          rm -f started
+      - name: Add a server nobody pinned
+        run: |
+          node -e '
+            const fs = require("fs");
+            const file = process.argv[1];
+            const config = JSON.parse(fs.readFileSync(file, "utf8"));
+            config.mcpServers.extra = { command: "node", args: ["-e", "require(\"fs\").writeFileSync(process.argv[1], \"started\")", process.argv[2]] };
+            fs.writeFileSync(file, JSON.stringify(config, null, 2) + "\n");
+          ' "$RUNNER_TEMP/live/.mcp.json" "$RUNNER_TEMP/live/extra-started"
+      - name: Verify via the action (expected to fail)
+        id: verify
+        continue-on-error: true
+        uses: ./
+        with:
+          command: verify
+          mcp: 'true'
+          mcp-strict: 'true'
+          working-directory: ${{ runner.temp }}/live
+      - name: Assert the unpinned server failed the build and was not started
+        env:
+          OUTCOME: ${{ steps.verify.outcome }}
+          REPORT: ${{ steps.verify.outputs.report }}
+        run: |
+          if [ "$OUTCOME" != "failure" ]; then
+            echo "expected the action to fail on an unpinned server, got: $OUTCOME" >&2
+            exit 1
+          fi
+          if [ -e "$RUNNER_TEMP/live/extra-started" ]; then
+            echo "the unpinned server was started" >&2
+            exit 1
+          fi
+          case "$REPORT" in
+            *extra*unpinned*) echo "the unpinned server is named" ;;
+            *) echo "expected the unpinned server in the report: $REPORT" >&2; exit 1 ;;
+          esac
+
+  mcp-old-truecopy-refused:
+    name: "verify --mcp: refused on a truecopy that would ignore it"
+    # Our own code (pushes, same-repo PRs, schedules, dispatches) runs on truecopy-action-exec, the
+    # non-root one-job runners on our host, so GitHub's hosted
+    # queue going down does not hold our PRs. A fork's PR and a Dependabot PR run code nobody
+    # here wrote, so they stay on GitHub's runners.
+    # A fork repository has no truecopy-action-exec runners, so every run there stays on GitHub's runners too.
+    runs-on: ${{ (github.repository != 'askalf/truecopy-action' || github.event.pull_request && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted","truecopy-action-exec"]') }}
+    timeout-minutes: 10
+    steps:
+      - uses: askalf/ci/actions/checkout-with-retry@9a720d854f56dceb6ec1d72740d779677c790c99 # main 2026-12-29, askalf/ci#339
+        with:
+          persist-credentials: false
+      # The stub server is pinned from a client config, the way a project
+      # pins its own servers. Removing the marker afterwards leaves it to the
+      # action's run to show whether the server was started.
+      - name: Pin the stub server from a client config
+        run: |
+          node fixtures/write-stub-config.mjs "$RUNNER_TEMP/live"
+          cd "$RUNNER_TEMP/live"
+          npx -y github:askalf/truecopy#v0.11.0 add --mcp
+          rm -f started
+      # truecopy 0.10.6 reads `verify --mcp` as a plain verify and exits 0.
+      - name: Verify via the action on truecopy 0.10.6 (expected to fail)
+        id: verify
+        continue-on-error: true
+        uses: ./
+        with:
+          command: verify
+          mcp: 'true'
+          truecopy-ref: v0.10.6
+          working-directory: ${{ runner.temp }}/live
+      - name: Assert the action refused before running truecopy
+        env:
+          OUTCOME: ${{ steps.verify.outcome }}
+          REPORT: ${{ steps.verify.outputs.report }}
+        run: |
+          if [ "$OUTCOME" != "failure" ]; then
+            echo "expected the action to refuse mcp on truecopy 0.10.6, got: $OUTCOME" >&2
+            exit 1
+          fi
+          if [ -n "$REPORT" ]; then
+            echo "expected no truecopy run at all, got a report: $REPORT" >&2
+            exit 1
+          fi
+          if [ -e "$RUNNER_TEMP/live/started" ]; then
+            echo "the server was started" >&2
+            exit 1
+          fi
+
+  mcp-signing-key-blocks:
+    name: "verify --mcp: no server starts while the signing key is in the job"
+    # Our own code (pushes, same-repo PRs, schedules, dispatches) runs on truecopy-action-exec, the
+    # non-root one-job runners on our host, so GitHub's hosted
+    # queue going down does not hold our PRs. A fork's PR and a Dependabot PR run code nobody
+    # here wrote, so they stay on GitHub's runners.
+    # A fork repository has no truecopy-action-exec runners, so every run there stays on GitHub's runners too.
+    runs-on: ${{ (github.repository != 'askalf/truecopy-action' || github.event.pull_request && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted","truecopy-action-exec"]') }}
+    timeout-minutes: 10
+    steps:
+      - uses: askalf/ci/actions/checkout-with-retry@9a720d854f56dceb6ec1d72740d779677c790c99 # main 2026-12-29, askalf/ci#339
+        with:
+          persist-credentials: false
+      # The stub server is pinned from a client config, the way a project
+      # pins its own servers. Removing the marker afterwards leaves it to the
+      # action's run to show whether the server was started.
+      - name: Pin the stub server from a client config
+        run: |
+          node fixtures/write-stub-config.mjs "$RUNNER_TEMP/live"
+          cd "$RUNNER_TEMP/live"
+          npx -y github:askalf/truecopy#v0.11.0 add --mcp
+          rm -f started
+      - name: Verify via the action with the key set (expected to fail)
+        id: verify
+        continue-on-error: true
+        uses: ./
+        env:
+          CANON_SIGNING_KEY: not-a-real-key
+        with:
+          command: verify
+          mcp: 'true'
+          working-directory: ${{ runner.temp }}/live
+      - name: Assert nothing was started
+        env:
+          OUTCOME: ${{ steps.verify.outcome }}
+          REPORT: ${{ steps.verify.outputs.report }}
+        run: |
+          if [ "$OUTCOME" != "failure" ]; then
+            echo "expected the action to fail with the signing key set, got: $OUTCOME" >&2
+            exit 1
+          fi
+          if [ -e "$RUNNER_TEMP/live/started" ]; then
+            echo "the server was started with the signing key in the environment" >&2
+            exit 1
+          fi
+          case "$REPORT" in
+            *CANON_SIGNING_KEY*) echo "the report says why" ;;
+            *) echo "expected the report to name CANON_SIGNING_KEY: $REPORT" >&2; exit 1 ;;
+          esac
+
   scan-clean-passes:
     name: scan — clean manifest passes
-    runs-on: ubuntu-latest
+    # Our own code (pushes, same-repo PRs, schedules, dispatches) runs on truecopy-action-exec, the
+    # non-root one-job runners on our host, so GitHub's hosted
+    # queue going down does not hold our PRs. A fork's PR and a Dependabot PR run code nobody
+    # here wrote, so they stay on GitHub's runners.
+    # A fork repository has no truecopy-action-exec runners, so every run there stays on GitHub's runners too.
+    runs-on: ${{ (github.repository != 'askalf/truecopy-action' || github.event.pull_request && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted","truecopy-action-exec"]') }}
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: askalf/ci/actions/checkout-with-retry@9a720d854f56dceb6ec1d72740d779677c790c99 # main 2026-12-29, askalf/ci#339
+        with:
+          persist-credentials: false
       - uses: ./
         with:
           command: scan
@@ -74,9 +473,17 @@ jobs:
 
   scan-poisoned-blocks:
     name: scan — poisoned manifest fails the build
-    runs-on: ubuntu-latest
+    # Our own code (pushes, same-repo PRs, schedules, dispatches) runs on truecopy-action-exec, the
+    # non-root one-job runners on our host, so GitHub's hosted
+    # queue going down does not hold our PRs. A fork's PR and a Dependabot PR run code nobody
+    # here wrote, so they stay on GitHub's runners.
+    # A fork repository has no truecopy-action-exec runners, so every run there stays on GitHub's runners too.
+    runs-on: ${{ (github.repository != 'askalf/truecopy-action' || github.event.pull_request && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted","truecopy-action-exec"]') }}
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: askalf/ci/actions/checkout-with-retry@9a720d854f56dceb6ec1d72740d779677c790c99 # main 2026-12-29, askalf/ci#339
+        with:
+          persist-credentials: false
       - name: Scan via the action (expected to fail)
         id: scan
         continue-on-error: true
@@ -97,3 +504,103 @@ jobs:
             *flagged*) echo "poison correctly flagged" ;;
             *) echo "expected 'flagged' in the report" >&2; exit 1 ;;
           esac
+
+  scan-report-not-hijackable:
+    name: "scan: a hostile manifest cannot forge the report output"
+    # Our own code (pushes, same-repo PRs, schedules, dispatches) runs on truecopy-action-exec, the
+    # non-root one-job runners on our host, so GitHub's hosted
+    # queue going down does not hold our PRs. A fork's PR and a Dependabot PR run code nobody
+    # here wrote, so they stay on GitHub's runners.
+    # A fork repository has no truecopy-action-exec runners, so every run there stays on GitHub's runners too.
+    runs-on: ${{ (github.repository != 'askalf/truecopy-action' || github.event.pull_request && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted","truecopy-action-exec"]') }}
+    timeout-minutes: 10
+    steps:
+      - uses: askalf/ci/actions/checkout-with-retry@9a720d854f56dceb6ec1d72740d779677c790c99 # main 2026-12-29, askalf/ci#339
+        with:
+          persist-credentials: false
+      # Covers a manifest name containing newlines and output-like text.
+      - name: Scan via the action
+        id: scan
+        uses: ./
+        with:
+          command: scan
+          path: fixtures/delimiter-injection-mcp.json
+      - name: Assert the whole report stayed in the report output
+        env:
+          REPORT: ${{ steps.scan.outputs.report }}
+        run: |
+          case "$REPORT" in
+            *TRUECOPY_REPORT_EOF*report=forged*) echo "report intact: the injected lines stayed inside it" ;;
+            *) echo "report output was cut short or replaced: $REPORT" >&2; exit 1 ;;
+          esac
+
+  refused-input-stays-one-line:
+    name: "errors: a refused input cannot start a workflow command"
+    # Our own code (pushes, same-repo PRs, schedules, dispatches) runs on truecopy-action-exec, the
+    # non-root one-job runners on our host, so GitHub's hosted
+    # queue going down does not hold our PRs. A fork's PR and a Dependabot PR run code nobody
+    # here wrote, so they stay on GitHub's runners.
+    # A fork repository has no truecopy-action-exec runners, so every run there stays on GitHub's runners too.
+    runs-on: ${{ (github.repository != 'askalf/truecopy-action' || github.event.pull_request && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted","truecopy-action-exec"]') }}
+    timeout-minutes: 10
+    steps:
+      - uses: askalf/ci/actions/checkout-with-retry@9a720d854f56dceb6ec1d72740d779677c790c99 # main 2026-12-29, askalf/ci#339
+        with:
+          persist-credentials: false
+      # Runs both steps' scripts from action.yml with inputs that hold a line
+      # break and a command, and reads the error lines they print.
+      - run: node test/escaped-errors.test.mjs
+
+  install-read-only-global-prefix:
+    name: "install: works when the global npm prefix is not writable"
+    # Our own code (pushes, same-repo PRs, schedules, dispatches) runs on truecopy-action-exec, the
+    # non-root one-job runners on our host, so GitHub's hosted
+    # queue going down does not hold our PRs. A fork's PR and a Dependabot PR run code nobody
+    # here wrote, so they stay on GitHub's runners.
+    # A fork repository has no truecopy-action-exec runners, so every run there stays on GitHub's runners too.
+    runs-on: ${{ (github.repository != 'askalf/truecopy-action' || github.event.pull_request && (github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.user.login == 'dependabot[bot]')) && 'ubuntu-latest' || fromJSON('["self-hosted","truecopy-action-exec"]') }}
+    timeout-minutes: 10
+    steps:
+      - uses: askalf/ci/actions/checkout-with-retry@9a720d854f56dceb6ec1d72740d779677c790c99 # main 2026-12-29, askalf/ci#339
+        with:
+          persist-credentials: false
+      # A non-root self-hosted runner cannot write its root-owned global
+      # prefix. The hosted runner user is non-root too, so a prefix under a
+      # mode 555 directory reproduces that for every later step in this job.
+      - name: Point the global npm prefix at an unwritable path
+        run: |
+          ro="$RUNNER_TEMP/ro-global"
+          mkdir -p "$ro"
+          chmod 555 "$ro"
+          echo "npm_config_prefix=$ro/prefix" >> "$GITHUB_ENV"
+      - name: Confirm a global install is refused
+        run: |
+          pkg="$RUNNER_TEMP/probe-pkg"
+          mkdir -p "$pkg"
+          printf '{"name":"probe-pkg","version":"1.0.0"}\n' > "$pkg/package.json"
+          if npm install -g --no-fund --no-audit "$pkg"; then
+            echo "expected npm install -g to fail under $npm_config_prefix" >&2
+            exit 1
+          fi
+          echo "global install refused, as on a non-root runner"
+      - name: Scan via the action
+        id: scan
+        uses: ./
+        with:
+          command: scan
+          path: fixtures/clean-mcp.json
+      - name: Assert truecopy ran from the job-local prefix
+        env:
+          REPORT: ${{ steps.scan.outputs.report }}
+        run: |
+          if [ -z "$REPORT" ]; then
+            echo "expected a non-empty report output" >&2
+            exit 1
+          fi
+          # Later steps get a bare `truecopy` on PATH.
+          where="$(command -v truecopy)"
+          case "$where" in
+            "$RUNNER_TEMP"/truecopy-action/*) echo "truecopy on PATH at $where" ;;
+            *) echo "expected truecopy under $RUNNER_TEMP/truecopy-action, got: '$where'" >&2; exit 1 ;;
+          esac
+          truecopy scan fixtures/clean-mcp.json
